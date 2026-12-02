@@ -13,6 +13,7 @@ default = ["precomputed-x25519-tables", "ring", "std"]
 precomputed-x25519-tables = ["x25519-dalek/precomputed-tables"] # Faster handshakes for about 30 KB of tables.
 ring = ["dep:ring"] # Takes priority if both backends are enabled.
 rust-crypto = ["dep:chacha20poly1305"] # Useful for portability as it doesn't depend on a C compiler.
+small-replay-window = [] # Saves about 7 KB of RAM per tunnel, but rejects packets reordered by more than 1024.
 std = ["jiff/std", "subtle/std", "tracing/std"] # Disable for targets without the standard library.
 
 [dependencies]

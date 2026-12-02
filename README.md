@@ -29,6 +29,7 @@ It features a re-designed API and internals that are tuned for maximizing throug
   Disable default features and enable `rust-crypto` to build for targets without the standard library; `sanstun` then only needs `alloc`.
 - `precomputed-x25519-tables` (default): speeds up generating X25519 keys, and so handshakes, with about 30 KB of precomputed tables.
   Disable default features to leave them out on targets with little flash.
+- `small-replay-window`: tracks replays in a 1024-bit instead of an 8192-bit window, which saves about 7 KB of RAM per tunnel (a `Tunnel` is 3.8 KB instead of 11 KB on `thumbv7em-none-eabi`) but rejects packets reordered by more than 1024.
 
 ## Out-of-scope
 

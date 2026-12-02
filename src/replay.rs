@@ -2,7 +2,12 @@ use crate::errors::Error;
 use crate::timers::REJECT_AFTER_MESSAGES;
 
 const WORD_SIZE: u64 = 64;
+/// The replay window is 8192 bits, as in the kernel implementation, unless the
+/// `small-replay-window` feature trades reordering tolerance for RAM.
+#[cfg(not(feature = "small-replay-window"))]
 const N_WORDS: u64 = 128;
+#[cfg(feature = "small-replay-window")]
+const N_WORDS: u64 = 16;
 const N_BITS: u64 = WORD_SIZE * N_WORDS;
 const _: () = assert!(REJECT_AFTER_MESSAGES <= u64::MAX - N_BITS);
 

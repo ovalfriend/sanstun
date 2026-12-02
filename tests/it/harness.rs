@@ -41,7 +41,11 @@ pub const HANDSHAKE_RESPONSE_SIZE: usize = 92;
 pub const COOKIE_REPLY_SIZE: usize = 64;
 
 /// sanstun uses an 8192-packet replay window; the paper uses 2000 packets.
+#[cfg(not(feature = "small-replay-window"))]
 pub const REPLAY_WINDOW: u64 = 8192;
+/// The `small-replay-window` feature shrinks the window to 1024 packets.
+#[cfg(feature = "small-replay-window")]
+pub const REPLAY_WINDOW: u64 = 1024;
 
 /// Handshakes per second before a peer considers itself under load.
 const HANDSHAKE_RATE_LIMIT: u64 = 10;
