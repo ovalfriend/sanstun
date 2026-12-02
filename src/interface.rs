@@ -102,7 +102,7 @@ impl Interface {
         let static_public = PublicKey::from(&static_private);
 
         for (peer_static_public, peer) in &mut self.peers {
-            peer.static_shared = dh(&static_private, peer_static_public)
+            peer.static_shared = dh(static_private.x25519(), peer_static_public)
                 .expect("a peer's key that passed `dh` is not low-order for any private key");
         }
         self.mac1_key = b2s_hash(LABEL_MAC1, static_public.as_bytes());
@@ -164,7 +164,7 @@ impl Interface {
             None => (
                 Tai64N::zero(),
                 Arc::default(),
-                dh(&self.static_private, &peer_static_public)?,
+                dh(self.static_private.x25519(), &peer_static_public)?,
             ),
         };
         let (index, index_lease) = self.indices.next();

@@ -1,7 +1,7 @@
 use super::index::Index;
 use super::timers::COOKIE_EXPIRATION_TIME;
 use crate::crypto::{
-    SharedKey, aead_chacha20_open, aead_chacha20_seal, b2s_hash, b2s_hmac, b2s_hmac2,
+    SharedKey, X25519Secret, aead_chacha20_open, aead_chacha20_seal, b2s_hash, b2s_hmac, b2s_hmac2,
     b2s_keyed_mac_16, dh, xaead_open,
 };
 use crate::errors::Error;
@@ -63,7 +63,7 @@ struct HandshakeInitSentState {
     local_index: Index,
     hash: [u8; KEY_LEN],
     chaining_key: Zeroizing<[u8; KEY_LEN]>,
-    ephemeral_private: x25519_dalek::ReusableSecret,
+    ephemeral_private: X25519Secret,
     time_sent: Timestamp,
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn parse_handshake_init(
         &[0x01],
     );
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = dh(static_private, &peer_ephemeral_public)?;
+    let ephemeral_shared = dh(static_private.x25519(), &peer_ephemeral_public)?;
     let temp = b2s_hmac(&chaining_key, ephemeral_shared.as_bytes());
     // initiator.chaining_key = HMAC(temp, 0x1)
     chaining_key = b2s_hmac(&temp, &[0x01]);
@@ -156,7 +156,7 @@ pub(crate) fn parse_handshake_init(
     // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
     let static_shared = match precomputed_static_shared(&peer_static_public) {
         Some(static_shared) => static_shared,
-        None => dh(static_private, &peer_static_public)?,
+        None => dh(static_private.x25519(), &peer_static_public)?,
     };
     let temp = b2s_hmac(&chaining_key, static_shared.as_bytes());
     // initiator.chaining_key = HMAC(temp, 0x1)
@@ -384,7 +384,7 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let static_shared = dh(&self.params.static_private, &unencrypted_ephemeral)?;
+        let static_shared = dh(self.params.static_private.x25519(), &unencrypted_ephemeral)?;
         let temp = b2s_hmac(&chaining_key, static_shared.as_bytes());
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
@@ -473,15 +473,14 @@ impl Handshake {
         let mut hash = INITIAL_CHAIN_HASH;
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
         // initiator.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519_dalek::ReusableSecret::random_from_rng(rng);
+        let ephemeral_private = X25519Secret::random(rng);
         // msg.message_type = 1
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&HANDSHAKE_INIT.to_le_bytes());
         // msg.sender_index = little_endian(initiator.sender_index)
         sender_index.copy_from_slice(&local_index.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-        unencrypted_ephemeral
-            .copy_from_slice(x25519_dalek::PublicKey::from(&ephemeral_private).as_bytes());
+        unencrypted_ephemeral.copy_from_slice(ephemeral_private.public_key().as_bytes());
         // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
         hash = b2s_hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
@@ -552,7 +551,7 @@ impl Handshake {
         let (encrypted_nothing, _) = rest.split_at_mut(16);
 
         // responder.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519_dalek::ReusableSecret::random_from_rng(rng);
+        let ephemeral_private = X25519Secret::random(rng);
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&HANDSHAKE_RESP.to_le_bytes());
@@ -561,8 +560,7 @@ impl Handshake {
         // msg.receiver_index = little_endian(initiator.sender_index)
         receiver_index.copy_from_slice(&peer_index.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(responder.ephemeral_private)
-        unencrypted_ephemeral
-            .copy_from_slice(x25519_dalek::PublicKey::from(&ephemeral_private).as_bytes());
+        unencrypted_ephemeral.copy_from_slice(ephemeral_private.public_key().as_bytes());
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         hash = b2s_hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)

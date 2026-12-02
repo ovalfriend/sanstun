@@ -2,6 +2,8 @@ use core::fmt;
 
 use zeroize::Zeroizing;
 
+use crate::crypto::X25519Secret;
+
 /// An X25519 public key.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PublicKey([u8; 32]);
@@ -14,10 +16,6 @@ impl PublicKey {
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
     }
-
-    pub(crate) fn to_dalek(self) -> x25519_dalek::PublicKey {
-        x25519_dalek::PublicKey::from(self.0)
-    }
 }
 
 impl From<[u8; 32]> for PublicKey {
@@ -28,7 +26,7 @@ impl From<[u8; 32]> for PublicKey {
 
 impl From<&StaticSecret> for PublicKey {
     fn from(secret: &StaticSecret) -> Self {
-        Self(x25519_dalek::PublicKey::from(&secret.0).to_bytes())
+        secret.0.public_key()
     }
 }
 
@@ -44,21 +42,21 @@ impl fmt::Debug for PublicKey {
 
 /// An X25519 static private key, zeroized on drop.
 #[derive(Clone)]
-pub struct StaticSecret(x25519_dalek::StaticSecret);
+pub struct StaticSecret(X25519Secret);
 
 impl StaticSecret {
     pub fn as_bytes(&self) -> &[u8; 32] {
         self.0.as_bytes()
     }
 
-    pub(crate) fn as_dalek(&self) -> &x25519_dalek::StaticSecret {
+    pub(crate) fn x25519(&self) -> &X25519Secret {
         &self.0
     }
 }
 
 impl From<Zeroizing<[u8; 32]>> for StaticSecret {
     fn from(bytes: Zeroizing<[u8; 32]>) -> Self {
-        Self(x25519_dalek::StaticSecret::from(*bytes))
+        Self(X25519Secret::from_bytes(bytes))
     }
 }
 

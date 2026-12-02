@@ -3,6 +3,7 @@ use crate::errors::Error;
 use blake2::digest::consts::U16;
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
+use rand::{CryptoRng, RngExt};
 use zeroize::Zeroizing;
 
 type HmacBlake2s = hmac::SimpleHmac<Blake2s256>;
@@ -130,6 +131,29 @@ pub(crate) use aead_ring::AeadKey;
 #[cfg(all(feature = "rust-crypto", not(feature = "ring")))]
 pub(crate) use aead_rust_crypto::AeadKey;
 
+#[cfg(feature = "aws-lc-rs")]
+mod x25519_aws_lc;
+#[cfg_attr(
+    feature = "aws-lc-rs",
+    expect(dead_code, reason = "`aws-lc-rs` takes priority if it is enabled")
+)]
+mod x25519_dalek;
+
+#[cfg(feature = "aws-lc-rs")]
+pub(crate) use x25519_aws_lc::X25519Secret;
+#[cfg(not(feature = "aws-lc-rs"))]
+pub(crate) use x25519_dalek::X25519Secret;
+
+impl X25519Secret {
+    /// Generates a private key from `rng`.
+    pub(crate) fn random(rng: &mut impl CryptoRng) -> Self {
+        let mut bytes = Zeroizing::new([0; 32]);
+        rng.fill(&mut bytes[..]);
+
+        Self::from_bytes(bytes)
+    }
+}
+
 /// Encrypts `data` with XChaCha20-Poly1305 and appends the 16-byte authentication tag.
 pub(crate) fn xaead_seal(
     ciphertext: &mut [u8],
@@ -178,14 +202,11 @@ pub(crate) fn nonce(counter: u64) -> [u8; 12] {
 /// Derives the X25519 shared secret for `private` and `public`.
 ///
 /// Rejects low-order public keys that produce an all-zero shared secret.
-pub(crate) fn dh(private: &impl x25519::Secret, public: &PublicKey) -> Result<SharedKey, Error> {
-    let shared = private.diffie_hellman(&public.to_dalek());
-
-    if !shared.was_contributory() {
-        return Err(Error::LowOrderPoint);
-    }
-
-    Ok(SharedKey(Zeroizing::new(shared.to_bytes())))
+pub(crate) fn dh(private: &X25519Secret, public: &PublicKey) -> Result<SharedKey, Error> {
+    private
+        .diffie_hellman(public)
+        .map(SharedKey)
+        .ok_or(Error::LowOrderPoint)
 }
 
 /// An X25519 shared secret validated by [`dh`], zeroized on drop.
@@ -198,43 +219,13 @@ impl SharedKey {
     }
 }
 
-mod x25519 {
-    use crate::StaticSecret;
-    use x25519_dalek::{PublicKey, ReusableSecret, SharedSecret};
-
-    pub trait Secret {
-        fn diffie_hellman(&self, public: &PublicKey) -> SharedSecret;
-    }
-
-    impl Secret for StaticSecret {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Called through the validating `dh` wrapper."
-        )]
-        fn diffie_hellman(&self, public: &PublicKey) -> SharedSecret {
-            self.as_dalek().diffie_hellman(public)
-        }
-    }
-
-    impl Secret for ReusableSecret {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Called through the validating `dh` wrapper."
-        )]
-        fn diffie_hellman(&self, public: &PublicKey) -> SharedSecret {
-            ReusableSecret::diffie_hellman(self, public)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StaticSecret;
 
     #[test]
     fn dh_rejects_low_order_points() {
-        let private = StaticSecret::from(Zeroizing::new([1; 32]));
+        let private = X25519Secret::from_bytes(Zeroizing::new([1; 32]));
         let p_minus_1 = {
             let mut p = [0xff; 32];
             p[0] = 0xec;
@@ -270,13 +261,45 @@ mod tests {
 
     #[test]
     fn dh_agrees_on_valid_keys() {
-        let a = StaticSecret::from(Zeroizing::new([1; 32]));
-        let b = StaticSecret::from(Zeroizing::new([2; 32]));
+        let a = X25519Secret::from_bytes(Zeroizing::new([1; 32]));
+        let b = X25519Secret::from_bytes(Zeroizing::new([2; 32]));
 
-        let ab = dh(&a, &PublicKey::from(&b)).unwrap();
-        let ba = dh(&b, &PublicKey::from(&a)).unwrap();
+        let ab = dh(&a, &b.public_key()).unwrap();
+        let ba = dh(&b, &a.public_key()).unwrap();
 
         assert_eq!(ab.as_bytes(), ba.as_bytes());
+    }
+
+    #[cfg(feature = "aws-lc-rs")]
+    #[test]
+    fn aws_lc_x25519_matches_dalek() {
+        use rand::SeedableRng as _;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let p = {
+            let mut p = [0xff; 32];
+            p[0] = 0xed;
+            p[31] = 0x7f;
+            p
+        };
+        let mut p_plus_2 = p;
+        p_plus_2[0] += 2;
+
+        // Random points are on the curve or its twist, with the ignored top bit set or not.
+        let points = (0..1000).map(|_| rng.random()).chain([p, p_plus_2]);
+
+        for point in points.collect::<Vec<[u8; 32]>>() {
+            let scalar: [u8; 32] = rng.random();
+            let dalek = x25519_dalek::X25519Secret::from_bytes(Zeroizing::new(scalar));
+            let aws_lc = x25519_aws_lc::X25519Secret::from_bytes(Zeroizing::new(scalar));
+
+            assert_eq!(
+                aws_lc.diffie_hellman(&PublicKey::from(point)),
+                dalek.diffie_hellman(&PublicKey::from(point)),
+                "{point:x?}"
+            );
+            assert_eq!(aws_lc.public_key(), dalek.public_key());
+        }
     }
 
     #[test]
