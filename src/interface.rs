@@ -1,4 +1,4 @@
-use crate::crypto::{b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, xaead_seal};
+use crate::crypto::{SharedKey, b2s_hash, b2s_keyed_mac_16, b2s_keyed_mac_16_2, dh, xaead_seal};
 use crate::handshake::{LABEL_COOKIE, LABEL_MAC1, parse_handshake_init};
 use crate::index::TunnelIndices;
 use crate::message::{
@@ -36,6 +36,16 @@ type Cookie = [u8; COOKIE_SIZE];
 /// session but cannot carry data, so bounding memory is worth more than remembering every peer.
 const MAX_REMEMBERED_PEERS: usize = 10_000;
 
+/// What the interface remembers about a peer it created a tunnel for.
+struct Peer {
+    /// The latest accepted handshake initiation timestamp.
+    last_handshake: Tai64N,
+    /// Alive while the peer has a tunnel.
+    tunnels: Weak<()>,
+    /// The X25519 shared secret of our and the peer's static keys, which every handshake needs.
+    static_shared: SharedKey,
+}
+
 /// A WireGuard interface whose tunnels share one static key.
 ///
 /// Create a [`Tunnel`] for each peer with [`Interface::new_tunnel`]. Pass incoming datagrams to
@@ -52,9 +62,8 @@ pub struct Interface {
     rng: ForwardSecureRng,
     indices: TunnelIndices,
     rate_limiter: RateLimiter,
-    /// The latest accepted handshake timestamp of each peer, with a handle that is alive while
-    /// the peer has a tunnel.
-    last_handshake_timestamps: BTreeMap<PublicKey, (Tai64N, Weak<()>)>,
+    /// The peers we created tunnels for, by static public key.
+    peers: BTreeMap<PublicKey, Peer>,
 }
 
 impl Interface {
@@ -84,7 +93,7 @@ impl Interface {
             cookie_key: b2s_hash(LABEL_COOKIE, static_public.as_bytes()),
             indices,
             rate_limiter: RateLimiter::new(now),
-            last_handshake_timestamps: BTreeMap::new(),
+            peers: BTreeMap::new(),
         }
     }
 
@@ -92,6 +101,10 @@ impl Interface {
     pub fn with_static_private(mut self, static_private: StaticSecret) -> Self {
         let static_public = PublicKey::from(&static_private);
 
+        for (peer_static_public, peer) in &mut self.peers {
+            peer.static_shared = dh(&static_private, peer_static_public)
+                .expect("a peer's key that passed `dh` is not low-order for any private key");
+        }
         self.mac1_key = b2s_hash(LABEL_MAC1, static_public.as_bytes());
         self.cookie_key = b2s_hash(LABEL_COOKIE, static_public.as_bytes());
         self.static_private = static_private;
@@ -141,31 +154,47 @@ impl Interface {
         now: jiff::Timestamp,
     ) -> Result<Tunnel, Error> {
         let now = Timestamp::from(now);
+        let (last_handshake, peer_lease, static_shared) = match self.peers.get(&peer_static_public)
+        {
+            Some(peer) => (
+                peer.last_handshake,
+                peer.tunnels.upgrade().unwrap_or_default(),
+                peer.static_shared.clone(),
+            ),
+            None => (
+                Tai64N::zero(),
+                Arc::default(),
+                dh(&self.static_private, &peer_static_public)?,
+            ),
+        };
         let (index, index_lease) = self.indices.next();
-        let (last_timestamp, peer_lease) =
-            match self.last_handshake_timestamps.get(&peer_static_public) {
-                Some((last, tunnels)) => (*last, tunnels.upgrade().unwrap_or_default()),
-                None => (Tai64N::zero(), Arc::default()),
-            };
         let tunnels = Arc::downgrade(&peer_lease);
 
         let tunnel = Tunnel::new(
             self.static_private.clone(),
+            self.static_public,
             peer_static_public,
+            static_shared.clone(),
             config,
             index,
             index_lease,
             peer_lease,
             &mut self.rng,
             now,
-        )?;
+        );
 
-        self.last_handshake_timestamps
-            .insert(peer_static_public, (last_timestamp, tunnels));
-        if self.last_handshake_timestamps.len() > MAX_REMEMBERED_PEERS {
+        self.peers.insert(
+            peer_static_public,
+            Peer {
+                last_handshake,
+                tunnels,
+                static_shared,
+            },
+        );
+        if self.peers.len() > MAX_REMEMBERED_PEERS {
             for _ in self
-                .last_handshake_timestamps
-                .extract_if(.., |_, (_, tunnels)| tunnels.strong_count() == 0)
+                .peers
+                .extract_if(.., |_, peer| peer.tunnels.strong_count() == 0)
             {}
         }
 
@@ -211,15 +240,20 @@ impl Interface {
                     &self.static_private,
                     &self.static_public,
                     datagram.try_into().expect("handshake length was checked"),
+                    |peer_static_public| {
+                        let peer = self.peers.get(peer_static_public)?;
+
+                        Some(peer.static_shared.clone())
+                    },
                 )?;
 
-                if let Some((last, _)) = self
-                    .last_handshake_timestamps
+                if let Some(peer) = self
+                    .peers
                     .get_mut(&init.peer_static_public())
-                    .filter(|(_, tunnels)| tunnels.strong_count() > 0)
+                    .filter(|peer| peer.tunnels.strong_count() > 0)
                 {
-                    if init.0.timestamp.after(last) {
-                        *last = init.0.timestamp;
+                    if init.0.timestamp.after(&peer.last_handshake) {
+                        peer.last_handshake = init.0.timestamp;
                         init.0.replay_check = ReplayCheck::Fresh;
                     } else {
                         init.0.replay_check = ReplayCheck::Replayed;
@@ -455,7 +489,7 @@ mod tests {
             received,
             Ok(Received::Message(ReceivedMessage::HandshakeInitiation(_)))
         ));
-        assert!(responder.last_handshake_timestamps.is_empty());
+        assert!(responder.peers.is_empty());
     }
 
     fn under_load(now: Timestamp) -> Interface {

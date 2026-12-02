@@ -58,6 +58,23 @@ fn bench_handshake(c: &mut Criterion) {
         )
     });
 
+    // Receiving the same initiation again only marks it as a replay, which costs nothing extra.
+    now += STEP;
+    let initiation = a.restart_handshake(now).unwrap();
+    group.bench_function("receive_handshake_initiation", |bencher| {
+        bencher.iter(|| black_box(interface_b.receive(ADDR, &initiation, now).unwrap()))
+    });
+
+    group.bench_function("new_tunnel", |bencher| {
+        bencher.iter(|| {
+            black_box(
+                interface_a
+                    .new_tunnel(b_public, TunnelConfig::default(), now)
+                    .unwrap(),
+            )
+        })
+    });
+
     // Each response only completes the handshake it answers, so every one gets a new initiator.
     group.bench_function("handle_handshake_response", |bencher| {
         bencher.iter_batched(

@@ -3,7 +3,6 @@ use crate::errors::Error;
 use blake2::digest::consts::U16;
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
-use x25519_dalek::SharedSecret;
 use zeroize::Zeroizing;
 
 type HmacBlake2s = hmac::SimpleHmac<Blake2s256>;
@@ -186,15 +185,16 @@ pub(crate) fn dh(private: &impl x25519::Secret, public: &PublicKey) -> Result<Sh
         return Err(Error::LowOrderPoint);
     }
 
-    Ok(SharedKey(shared))
+    Ok(SharedKey(Zeroizing::new(shared.to_bytes())))
 }
 
-/// An X25519 shared secret validated by [`dh`].
-pub(crate) struct SharedKey(SharedSecret);
+/// An X25519 shared secret validated by [`dh`], zeroized on drop.
+#[derive(Clone)]
+pub(crate) struct SharedKey(Zeroizing<[u8; 32]>);
 
 impl SharedKey {
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
+        &self.0
     }
 }
 

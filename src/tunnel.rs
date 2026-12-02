@@ -1,3 +1,4 @@
+use crate::crypto::SharedKey;
 use crate::errors::Error;
 use crate::handshake::Handshake;
 use crate::index::{Index, TunnelId};
@@ -178,29 +179,35 @@ impl Tunnel {
         Ok(())
     }
 
+    /// Creates a tunnel to `peer_static_public`.
+    ///
+    /// `static_public` must belong to `static_private`, and `static_shared` must be their X25519
+    /// shared secret with `peer_static_public`, validated by [`crate::crypto::dh`].
     #[expect(
         clippy::too_many_arguments,
         reason = "Initializes the peer, session index, timers and key material."
     )]
     pub(crate) fn new(
         static_private: StaticSecret,
+        static_public: PublicKey,
         peer_static_public: PublicKey,
+        static_shared: SharedKey,
         config: TunnelConfig,
         index: Index,
         index_lease: Arc<()>,
         peer_lease: Arc<()>,
         rng: &mut impl CryptoRng,
         now: Timestamp,
-    ) -> Result<Self, Error> {
-        let static_public = PublicKey::from(&static_private);
+    ) -> Self {
         let handshake = Handshake::new(
             static_private,
             static_public,
             peer_static_public,
+            static_shared,
             config.preshared_key,
-        )?;
+        );
 
-        Ok(Tunnel {
+        Tunnel {
             handshake,
             sessions: Sessions::new(index),
             timers: Timers::new(config.persistent_keepalive, now),
@@ -210,7 +217,7 @@ impl Tunnel {
             established: false,
             _index_lease: index_lease,
             _peer_lease: peer_lease,
-        })
+        }
     }
 
     /// Returns this tunnel's ID within its [`Interface`](crate::Interface).

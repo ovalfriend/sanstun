@@ -109,10 +109,14 @@ struct WriteCookie {
 }
 
 /// Parses and authenticates a handshake initiation addressed to `static_public`.
+///
+/// `precomputed_static_shared` returns the static-static shared secret if it is already known
+/// for the initiator's static key, which saves one X25519 operation.
 pub(crate) fn parse_handshake_init(
     static_private: &StaticSecret,
     static_public: &PublicKey,
     datagram: &[u8; HANDSHAKE_INIT_SZ],
+    precomputed_static_shared: impl FnOnce(&PublicKey) -> Option<SharedKey>,
 ) -> Result<HandshakeInitiation, Error> {
     let sender_idx = u32::from_le_bytes(datagram[4..8].try_into().unwrap());
     let unencrypted_ephemeral: [u8; KEY_LEN] = datagram[8..40].try_into().unwrap();
@@ -150,7 +154,10 @@ pub(crate) fn parse_handshake_init(
     hash = b2s_hash(&hash, encrypted_static);
 
     // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-    let static_shared = dh(static_private, &peer_static_public)?;
+    let static_shared = match precomputed_static_shared(&peer_static_public) {
+        Some(static_shared) => static_shared,
+        None => dh(static_private, &peer_static_public)?,
+    };
     let temp = b2s_hmac(&chaining_key, static_shared.as_bytes());
     // initiator.chaining_key = HMAC(temp, 0x1)
     chaining_key = b2s_hmac(&temp, &[0x01]);
@@ -194,12 +201,12 @@ impl NoiseParams {
         static_private: StaticSecret,
         static_public: PublicKey,
         peer_static_public: PublicKey,
+        static_shared: SharedKey,
         preshared_key: Option<PresharedKey>,
-    ) -> Result<NoiseParams, Error> {
-        let static_shared = dh(&static_private, &peer_static_public)?;
+    ) -> NoiseParams {
         let initial_sending_mac_key = b2s_hash(LABEL_MAC1, peer_static_public.as_bytes());
 
-        Ok(NoiseParams {
+        NoiseParams {
             static_public,
             static_private,
             peer_static_public,
@@ -207,30 +214,36 @@ impl NoiseParams {
             sending_mac1_key: initial_sending_mac_key,
             preshared_key: preshared_key
                 .unwrap_or_else(|| PresharedKey::from(Zeroizing::new([0u8; 32]))),
-        })
+        }
     }
 }
 
 impl Handshake {
+    /// Creates the handshake state for `peer_static_public`.
+    ///
+    /// `static_shared` is the X25519 shared secret of the two static keys, validated by
+    /// [`dh`].
     pub(crate) fn new(
         static_private: StaticSecret,
         static_public: PublicKey,
         peer_static_public: PublicKey,
+        static_shared: SharedKey,
         preshared_key: Option<PresharedKey>,
-    ) -> Result<Handshake, Error> {
+    ) -> Handshake {
         let params = NoiseParams::new(
             static_private,
             static_public,
             peer_static_public,
+            static_shared,
             preshared_key,
-        )?;
+        );
 
-        Ok(Handshake {
+        Handshake {
             params,
             previous: HandshakeState::None,
             state: HandshakeState::None,
             cookies: Default::default(),
-        })
+        }
     }
 
     pub(crate) fn remote_static_public(&self) -> PublicKey {
@@ -476,7 +489,7 @@ impl Handshake {
         chaining_key = b2s_hmac(&b2s_hmac(&chaining_key, unencrypted_ephemeral), &[0x01]);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = dh(&ephemeral_private, &self.params.peer_static_public)
-            .expect("`Handshake::new` rejects a low-order peer static key");
+            .expect("`Interface::new_tunnel` rejects a low-order peer static key");
         let temp = b2s_hmac(&chaining_key, ephemeral_shared.as_bytes());
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
