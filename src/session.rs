@@ -171,13 +171,12 @@ impl Session {
         &self,
         packet: TransportData,
     ) -> Result<DecapsulateBatch<'_>, Error> {
-        let mut batch = DecapsulateBatch {
-            session: self,
-            counters: Vec::with_capacity(TYPICAL_BATCH_LEN),
-        };
-        batch.push(packet)?;
+        self.will_receive(&packet)?;
 
-        Ok(batch)
+        Ok(DecapsulateBatch {
+            session: self,
+            counters: Counters::new(packet.counter),
+        })
     }
 
     /// Checks a data message's index and counter before decryption.
@@ -538,7 +537,7 @@ fn encrypt_payload<'a>(
 #[must_use = "the data messages are not decrypted until the batch is finished"]
 pub struct DecapsulateBatch<'t> {
     session: &'t Session,
-    counters: Vec<u64>,
+    counters: Counters,
 }
 
 impl DecapsulateBatch<'_> {
@@ -575,7 +574,7 @@ pub struct PendingDecapsulate {
     key: SessionKey,
     receiving_index: Index,
     session: SessionId,
-    counters: Vec<u64>,
+    counters: Counters,
 }
 
 #[expect(clippy::len_without_is_empty, reason = "a batch is never empty")]
@@ -603,7 +602,7 @@ impl PendingDecapsulate {
         let mut messages = messages.into_iter();
         let mut decrypted = Vec::with_capacity(self.counters.len());
 
-        for &counter in &self.counters {
+        for counter in self.counters.iter() {
             let Some((message, mut dst)) = messages.next() else {
                 debug_assert!(false, "fewer messages than the batch holds");
                 break;
@@ -624,6 +623,40 @@ impl PendingDecapsulate {
             session: self.session,
             messages: decrypted,
         }
+    }
+}
+
+/// The counters of a batch's messages in order.
+///
+/// Most batches hold a single message, so the first counter is stored inline and only larger
+/// batches allocate.
+#[derive(Debug)]
+struct Counters {
+    first: u64,
+    rest: Vec<u64>,
+}
+
+impl Counters {
+    fn new(first: u64) -> Self {
+        Self {
+            first,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, counter: u64) {
+        if self.rest.capacity() == 0 {
+            self.rest.reserve_exact(TYPICAL_BATCH_LEN - 1);
+        }
+        self.rest.push(counter);
+    }
+
+    fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        core::iter::once(self.first).chain(self.rest.iter().copied())
     }
 }
 
@@ -868,7 +901,7 @@ mod tests {
             batch.push(data(0, 1)),
             Err(Error::DuplicateCounter)
         ));
-        assert_eq!(batch.counters, [0]);
+        assert!(batch.counters.iter().eq([0]));
     }
 
     #[test]
